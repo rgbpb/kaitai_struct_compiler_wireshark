@@ -21,6 +21,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     outHeader.puts("-- This file is compatible with Lua 5.3")
     outHeader.puts
 
+    importList.add("local _ks_lua_version = tonumber(_VERSION:match(\"^Lua (%d+%.%d+)\"))")
+    importList.add("if not _ks_lua_version or _ks_lua_version < 5.3 then")
+    importList.add("    error(\"Kaitai Struct Wireshark dissectors require Lua 5.3 or newer; found \" .. _VERSION .. \". Use a Wireshark build compiled with Lua 5.3 or newer.\")")
+    importList.add("end")
     importList.add("local class = require(\"class\")")
     importList.add("require(\"tvbstream\")")
     importList.add("require(\"kaitaistruct\")")
@@ -60,11 +64,14 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   // plain field on it - no further unwrapping needed.
   override def fileFooter(topClassName: String): Unit = {
     emitProtoFieldDeclarations()
+    // TShark passes -X lua_scriptN arguments as top-level chunk varargs.
+    out.puts("local arg_ethertype = ...")
     typeProvider.topClass.meta.raw.get("-x-wireshark") match {
       case Some(regs: List[_]) => regs.foreach(emitWiresharkRegistration)
       case Some(reg: Map[_, _]) => emitWiresharkRegistration(reg)
       case Some(_) | None => // absent, or a shape we don't recognize - nothing to register
     }
+    emitArgumentEthertypeRegistration()
   }
 
   private def emitWiresharkRegistration(regAny: Any): Unit = {
@@ -81,11 +88,30 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
           case n => n.toString
         }
         val varName = s"dt_${table.replaceAll("[^a-zA-Z0-9_]", "_")}"
+        if (table == "ethertype") {
+          out.puts("if arg_ethertype == nil then")
+          out.inc
+        }
         out.puts(s"local $varName = DissectorTable.get('$table')")
         out.puts(s"$varName:add($patternLua, $protoName)")
+        if (table == "ethertype") {
+          out.dec
+          out.puts("end")
+        }
       case _ =>
         // malformed entry (missing table/pattern) - ignore rather than fail the build
     }
+  }
+
+  private def emitArgumentEthertypeRegistration(): Unit = {
+    out.puts("if arg_ethertype ~= nil then")
+    out.inc
+    out.puts("local ethertype = tonumber(arg_ethertype)")
+    out.puts("assert(ethertype and ethertype % 1 == 0 and ethertype >= 0x0600 and ethertype <= 0xFFFF, 'expected an integer EtherType from 0x0600 to 0xFFFF')")
+    out.puts("local dt_ethertype = DissectorTable.get('ethertype')")
+    out.puts(s"dt_ethertype:add(ethertype, $protoName)")
+    out.dec
+    out.puts("end")
   }
 
   override def classConstructorHeader(name: List[String], parentType: DataType, rootClassName: List[String], isHybrid: Boolean, params: List[ParamDefSpec]): Unit = {
