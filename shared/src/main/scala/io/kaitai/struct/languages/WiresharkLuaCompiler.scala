@@ -165,7 +165,12 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
         else "UINT64"
       case FloatMultiType(width, _) =>
         if (width.width == 8) "DOUBLE" else "FLOAT"
-      case _:StrType => "STRINGZ"
+      // Always FT_STRING, never FT_STRINGZ: Kaitai strings are delimited by a size
+      // or a terminator that is not necessarily NUL, and the tree item gets an explicit
+      // range + decoded value. For FT_STRINGZ Wireshark searches the packet for a NUL byte
+      // starting at the item offset; if there is none before the end of the data it
+      // raises "TreeItem_add: out of bounds" (e.g. terminator: 0x7c in term_strz).
+      case _:StrType => "STRING"
       case EnumType(_, _, basedOn) => attr2wireshark(basedOn)
       case _ => "BYTES"
     }
