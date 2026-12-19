@@ -442,7 +442,19 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
       case _: BytesEosType =>
         s"$io:read_bytes_full()"
       case BytesTerminatedType(terminator, include, consume, eosError, _) =>
-        s"$io:read_bytes_term($terminator, $include, $consume, $eosError)"
+        // `terminator` is a Seq[Byte]; interpolating it directly would emit
+        // Scala's toString (e.g. "List(0)"), which is not valid Lua.
+        if (terminator.length == 1) {
+          // Runtime compares c:byte() == term, so pass an unsigned integer
+          // (Scala bytes are signed, hence the mask).
+          val term = terminator.head & 0xFF
+          s"$io:read_bytes_term($term, $include, $consume, $eosError)"
+        } else {
+          // Multi-byte terminator: runtime expects a Lua string and uses
+          // #term as the unit size. \xNN escapes are valid since Lua 5.2.
+          val term = terminator.map(b => "\\x%02x".format(b & 0xFF)).mkString("\"", "", "\"")
+          s"$io:read_bytes_term_multi($term, $include, $consume, $eosError)"
+        }
       case BitsType1(bitEndian) =>
         s"$io:read_bits_int_${bitEndian.toSuffix}(1) ~= 0"
       case BitsType(width: Int, bitEndian) =>
