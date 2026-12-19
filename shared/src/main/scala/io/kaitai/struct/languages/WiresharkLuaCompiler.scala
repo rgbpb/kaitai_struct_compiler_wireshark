@@ -392,9 +392,26 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
   }
 
+  // Repeat spec the attribute was *declared* with. attrDebugEnd's `repeat`
+  // argument can't tell us: the call after the loop passes NoRepeat too.
+  private def declaredRepeat(id: Identifier): RepeatSpec = {
+    val found: Option[RepeatSpec] = id match {
+      case iid: InstanceIdentifier =>
+        typeProvider.nowClass.instances.get(iid).collect {
+          case p: ParseInstanceSpec => p.cond.repeat
+        }
+      case _ =>
+        typeProvider.nowClass.seq.find(_.id == id).map(_.cond.repeat)
+    }
+    found.getOrElse(NoRepeat)
+  }
+
   override def attrDebugEnd(attrName: Identifier, attrType: DataType, io: String, repeat: RepeatSpec): Unit = {
     attrType match {
       case _:UserType | _:SwitchType | _:ArrayType => {}
+      case _ if repeat == NoRepeat && declaredRepeat(attrName) != NoRepeat =>
+        // After-the-loop call of a repeated attribute: every element already got
+        // its own tree item inside the loop, and there is no scalar for the array.
       case _ =>
         val spec = attr2wireshark(attrType)
         val shortName = idToStr(attrName)
@@ -405,7 +422,11 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
         // number - use the raw value stashed by parseExpr() instead.
         val valueSrc = attrType match {
           case EnumType(_, _, _) => s"_raw_${idToStr(attrName)}"
-          case _ => privateMemberName(attrName)
+          case _ =>
+            val arr = privateMemberName(attrName)
+            // In-loop call: the element just parsed is the last array entry.
+            // `#arr` works for repeat-eos, repeat-expr and repeat-until alike.
+            if (repeat == NoRepeat) arr else s"$arr[#$arr]"
         }
         val valueExpr = wrap64(spec, valueSrc)
         out.puts(s"self._tree:add($fieldRef, $io._io.tvb(_offset, $io:pos() - _offset), $valueExpr)")
