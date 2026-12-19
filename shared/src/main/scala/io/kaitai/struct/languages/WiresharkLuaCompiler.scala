@@ -406,30 +406,77 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     found.getOrElse(NoRepeat)
   }
 
+  // A `switch-on` attribute has no single DataType, so attr2wireshark can't map
+  // it directly. Wireshark needs exactly one ProtoField per name, so pick one
+  // ftype able to carry every case's value, or None if there isn't a sensible one.
+  // Only plain integer / float / bytes / string cases are supported; a switch with
+  // user-type cases (each already gets its own subtree) or enum cases (the value
+  // is enum-wrapped, not a plain number) gets no scalar field.
+  private def switchFieldSpec(st: SwitchType): Option[String] = {
+    val caseTypes = st.cases.values.toList
+    if (caseTypes.isEmpty) return None
+    val simple = caseTypes.forall {
+      case _: UserType | _: SwitchType | _: ArrayType | _: EnumType => false
+      case _ => true
+    }
+    if (!simple) return None
+
+    val specs = caseTypes.map(attr2wireshark).distinct
+    if (specs.size == 1) return Some(specs.head)
+
+    // Mixed integer widths/signedness (e.g. u1/u2/u4/u8): use the smallest
+    // ftype that holds all of them.
+    val IntSpec = "(U?INT)(\\d+)".r
+    val parsed = specs.collect { case IntSpec(kind, w) => (kind == "INT", w.toInt) }
+    if (parsed.size != specs.size) return None
+    val anySigned = parsed.exists(_._1)
+    val width =
+      if (anySigned && parsed.exists(!_._1)) 64 // mixed signedness: be safe
+      else parsed.map(_._2).max
+    Some(s"${if (anySigned) "INT" else "UINT"}$width")
+  }
+
   override def attrDebugEnd(attrName: Identifier, attrType: DataType, io: String, repeat: RepeatSpec): Unit = {
     attrType match {
-      case _:UserType | _:SwitchType | _:ArrayType => {}
+      case _:UserType | _:ArrayType => {}
       case _ if repeat == NoRepeat && declaredRepeat(attrName) != NoRepeat =>
         // After-the-loop call of a repeated attribute: every element already got
         // its own tree item inside the loop, and there is no scalar for the array.
-      case _ =>
-        val spec = attr2wireshark(attrType)
-        val shortName = idToStr(attrName)
-        val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + publicMemberName(attrName)
-        val fieldRef = registerProtoField(protoFieldName(attrName), protoFieldArgs(shortName, dotName, spec, attrType))
-
-        // For enum fields self.<n> holds the enum-wrapped value, not a plain
-        // number - use the raw value stashed by parseExpr() instead.
-        val valueSrc = attrType match {
-          case EnumType(_, _, _) => s"_raw_${idToStr(attrName)}"
-          case _ =>
-            val arr = privateMemberName(attrName)
-            // In-loop call: the element just parsed is the last array entry.
-            // `#arr` works for repeat-eos, repeat-expr and repeat-until alike.
-            if (repeat == NoRepeat) arr else s"$arr[#$arr]"
+      case st: SwitchType =>
+        // The cases were already parsed (each assigns self.<name>); show the
+        // result as one field. When no case matched, self.<name> is nil.
+        switchFieldSpec(st).foreach { spec =>
+          emitAttrField(attrName, attrType, spec, io, repeat, guardNil = true)
         }
-        val valueExpr = wrap64(spec, valueSrc)
-        out.puts(s"self._tree:add($fieldRef, $io._io.tvb(_offset, $io:pos() - _offset), $valueExpr)")
+      case _ =>
+        emitAttrField(attrName, attrType, attr2wireshark(attrType), io, repeat, guardNil = false)
+    }
+  }
+
+  private def emitAttrField(attrName: Identifier, attrType: DataType, spec: String, io: String, repeat: RepeatSpec, guardNil: Boolean): Unit = {
+    val shortName = idToStr(attrName)
+    val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + publicMemberName(attrName)
+    val fieldRef = registerProtoField(protoFieldName(attrName), protoFieldArgs(shortName, dotName, spec, attrType))
+
+    // For enum fields self.<n> holds the enum-wrapped value, not a plain
+    // number - use the raw value stashed by parseExpr() instead.
+    val valueSrc = attrType match {
+      case EnumType(_, _, _) => s"_raw_${idToStr(attrName)}"
+      case _ =>
+        val arr = privateMemberName(attrName)
+        // In-loop call: the element just parsed is the last array entry.
+        // `#arr` works for repeat-eos, repeat-expr and repeat-until alike.
+        if (repeat == NoRepeat) arr else s"$arr[#$arr]"
+    }
+    val addStmt = s"self._tree:add($fieldRef, $io._io.tvb(_offset, $io:pos() - _offset), ${wrap64(spec, valueSrc)})"
+    if (guardNil) {
+      out.puts(s"if $valueSrc ~= nil then")
+      out.inc
+      out.puts(addStmt)
+      out.dec
+      out.puts("end")
+    } else {
+      out.puts(addStmt)
     }
   }
 
