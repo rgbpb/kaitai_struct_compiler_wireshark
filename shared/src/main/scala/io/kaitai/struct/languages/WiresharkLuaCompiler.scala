@@ -238,26 +238,52 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     super.readHeader(endian, isEmpty)
   }
 
-  // Value instances are lazy getters that nothing calls during dissection, so
-  // they never reached the packet tree. Evaluate them at the end of `_read` and
-  // add them as *generated* items (Wireshark renders those in [square brackets],
-  // like a computed IPv4 checksum). Each evaluation runs under pcall so an
-  // instance that can't be computed (nil operand, etc.) doesn't abort the dissector.
+  // Instances are lazy getters that nothing calls during dissection, so they
+  // never reached the packet tree. Evaluate them at the end of `_read`, in
+  // declaration order:
+  //  * value instances are added as *generated* items (Wireshark renders those
+  //    in [square brackets], like a computed IPv4 checksum);
+  //  * parse instances (`pos:`/`io:`/`size:` based reads) add their own tree
+  //    items from inside their getter, so it is enough to trigger the getter.
+  // Each evaluation runs under pcall so an instance that can't be computed
+  // (nil operand, position outside the packet, etc.) doesn't abort the dissector.
   override def readFooter(): Unit = {
     if (curReadEndian.isEmpty) {
       typeProvider.nowClass.instances.foreach {
         case (instName, vi: ValueInstanceSpec) => emitValueInstanceItem(instName, vi)
-        case _ => // parse instances are not evaluated eagerly
+        case (instName, _: ParseInstanceSpec) => emitParseInstanceEval(instName)
       }
     }
     super.readFooter()
   }
 
+  // Triggers the lazy getter of a parse instance so that it populates the tree.
+  // A parse instance seeks the stream and restores the position only when it
+  // finishes successfully; if the getter raises (e.g. `pos:` beyond the end of
+  // the packet) the stream would stay at the instance's offset, and the parent
+  // type - which is still in the middle of its own `_read` - would continue
+  // reading from the wrong place. So the position is restored unconditionally.
+  private def emitParseInstanceEval(instName: InstanceIdentifier): Unit = {
+    out.puts("do")
+    out.inc
+    out.puts(s"local _pos = $privateIoName:pos()")
+    out.puts(s"pcall(function() return self.${publicMemberName(instName)} end)")
+    out.puts(s"$privateIoName:seek(_pos)")
+    out.dec
+    out.puts("end")
+  }
+
+  private def privateIoName: String = "self._io"
+
   private def emitValueInstanceItem(instName: InstanceIdentifier, vi: ValueInstanceSpec): Unit =
     vi.dataTypeOpt match {
       case None => // type undecided, nothing sensible to display
-      case Some(_: UserType | _: SwitchType | _: ArrayType | CalcKaitaiStructType(_)) =>
-        // objects/arrays have no single-value Wireshark representation
+      case Some(_: UserType | _: SwitchType | _: ArrayType | CalcKaitaiStructType(_) |
+                KaitaiStreamType | OwnedKaitaiStreamType) =>
+        // objects/arrays/streams (`_io`) have no single-value Wireshark
+        // representation: they are Lua tables, which tree:add() rejects
+        // for any ftype. The lazy getter still exists, so other expressions
+        // (e.g. `one_or_two_io.size`) keep working.
       case Some(dataType) => emitValueInstanceField(instName, vi, dataType)
     }
 
@@ -316,7 +342,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
         io
     }
     val expr = parseExpr(dataType, newIO, defEndian)
-    out.puts(s"local _tree = self._tree:add($tvb, '${idToStr(id)}')")
+    out.puts(s"local _tree = self._tree:add($tvb, '${publicMemberName(id)}')")
     // Only the `autoRead = true` path of the base attrUserTypeParse is supported:
     // the constructor of the generated class calls _read() by itself, so a plain
     // assignment is enough. With `autoRead = false` (--no-auto-read, --debug or
@@ -459,7 +485,8 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   }
 
   private def emitAttrField(attrName: Identifier, attrType: DataType, spec: String, io: String, repeat: RepeatSpec, guardNil: Boolean): Unit = {
-    val shortName = idToStr(attrName)
+    // publicMemberName: an instance is shown as `header`, not as `_m_header`
+    val shortName = publicMemberName(attrName)
     val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + publicMemberName(attrName)
     val fieldRef = registerProtoField(protoFieldName(attrName), protoFieldArgs(shortName, dotName, spec, attrType))
 
