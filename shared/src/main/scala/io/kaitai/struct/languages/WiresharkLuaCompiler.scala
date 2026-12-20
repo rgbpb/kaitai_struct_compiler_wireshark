@@ -175,11 +175,13 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
       case _ => "BYTES"
     }
 
-  // Lua numbers can't carry full 64-bit precision; Wireshark's tree:add
-  // needs its UInt64/Int64 userdata for ftypes.UINT64/INT64 values.
+  // Lua numbers can't carry full 64-bit precision when passed to single-arg
+  // Int64()/UInt64(), which convert through IEEE 754 double (53-bit mantissa)
+  // and turn INT64_MAX (9223372036854775807) into 2^63 -> INT64_MIN.
+  // Round-trip through the raw 8-byte representation instead.
   private def wrap64(spec: String, valueSrc: String): String = spec match {
-    case "UINT64" => s"UInt64($valueSrc)"
-    case "INT64" => s"Int64($valueSrc)"
+    case "UINT64" => s"UInt64.decode(string.pack('<i8', $valueSrc), true)"
+    case "INT64" => s"Int64.decode(string.pack('<i8', $valueSrc), true)"
     case _ => valueSrc
   }
 
@@ -222,7 +224,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
     enumSpecOpt match {
       case Some(es) =>
-        val entries = es.map.iterator.map { case (id, v) => s"[$id] = '${v.name}'" }.mkString(", ")
+        val entries = es.map.iterator.map { case (id, v) =>
+          val keyLua = if (id == BigInt(Long.MinValue)) "(-9223372036854775807 - 1)" else id.toString
+          s"[$keyLua] = '${v.name}'"
+        }.mkString(", ")
         s"'$shortName', '$dotName', ftypes.$spec, {$entries}, base.DEC"
       case None =>
         s"'$shortName', '$dotName', ftypes.$spec"
