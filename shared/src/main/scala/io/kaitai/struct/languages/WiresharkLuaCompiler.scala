@@ -338,8 +338,9 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     var tvb = s"$io._io.tvb(_offset, 0)"
     val newIO = dataType match {
       case knownSizeType: UserTypeFromBytes =>
-        // we have a fixed buffer, thus we shall create separate IO for it
-        tvb = s"_tvb"
+        // we have a fixed buffer, thus we shall create separate IO for it.
+        // The item covers all consumed bytes, incl. terminator and padding.
+        tvb = s"_range"
         tvbCalcSize = false
         createSubstream(id, knownSizeType.bytes, io, rep, defEndian)
       case _: UserTypeInstream =>
@@ -505,7 +506,11 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
         // `#arr` works for repeat-eos, repeat-expr and repeat-until alike.
         if (repeat == NoRepeat) arr else s"$arr[#$arr]"
     }
-    val addStmt = s"self._tree:add($fieldRef, $io._io.tvb(_offset, $io:pos() - _offset), ${wrap64(spec, valueSrc)})"
+    val addStmt = if (spec == "BYTES") {
+      s"TVBStream.add_bytes(self._tree, $fieldRef, $io._io.tvb, _offset, $io:pos() - _offset, $valueSrc, '$shortName')"
+    } else {
+      s"self._tree:add($fieldRef, $io._io.tvb(_offset, $io:pos() - _offset), ${wrap64(spec, valueSrc)})"
+    }
     if (guardNil) {
       out.puts(s"if $valueSrc ~= nil then")
       out.inc
@@ -581,12 +586,26 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
   }
 
+  // Stream that the bytes of the current substream are read from. It isn't
+  // always self._io (instances with `io:`), and allocateIO isn't told.
+  private var substreamParentIo: String = privateIoName
+
+  override def createSubstream(id: Identifier, bt: BytesType, io: String, rep: RepeatSpec, defEndian: Option[FixedEndian]): String = {
+    substreamParentIo = io
+    super.createSubstream(id, bt, io, rep, defEndian)
+  }
+
+  // The substream must consist of the bytes that are left *after* terminator,
+  // padding and `process:` handling (the `_raw_*` value), not of everything
+  // consumed from the parent stream.
   override def allocateIO(varName: Identifier, rep: RepeatSpec): String = {
-    val varStr = privateMemberName(varName)
+    val io = substreamParentIo
+    val data = getRawIdExpr(varName, rep)
+    val name = idToStr(varName).stripPrefix("_raw_")
 
-    val args = getRawIdExpr(varName, rep)
-
-    out.puts("local _tvb = self._io._io.tvb(_offset, self._io:pos() - _offset)")
+    // `io` may itself be called `_io`: use it before declaring the new `_io`
+    out.puts(s"local _range = $io._io.tvb(_offset, $io:pos() - _offset)")
+    out.puts(s"local _tvb = TVBStream.substream_tvb($io._io.tvb, _offset, $data, '$name')")
     out.puts(s"local _io = $kstreamName(TVBStream(_tvb))")
     "_io"
   }
