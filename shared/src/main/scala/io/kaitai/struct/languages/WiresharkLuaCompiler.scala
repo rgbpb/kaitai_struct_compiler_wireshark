@@ -76,34 +76,93 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     parsed.flatMap(userTypes)
   }
 
+  // User types, and types only known to be some struct.
   private def isObjectType(dataType: DataType): Boolean = dataType match {
-    case _: UserType | CalcKaitaiStructType(_) => true
+    case _: StructType => true
     case _ => false
   }
 
-  private def isObjectElement(elType: DataType): Boolean = elType match {
-    case _: StructType => true
+  // Types whose values can be of several kinds, decided at run time.
+  private def isDynamicType(dataType: DataType): Boolean = dataType match {
+    case _: SwitchType | AnyType => true
     case _ => false
+  }
+
+  private def leafTypes(dataType: DataType): List[DataType] = dataType match {
+    case st: SwitchType => st.cases.values.toList.flatMap(leafTypes)
+    case at: ArrayType => leafTypes(at.elType)
+    case t => List(t)
+  }
+
+  // The types that the value of `expr`, evaluated in `cs`, can have. A `switch-on`
+  // with incompatible cases makes the compiler type such an expression as just
+  // `AnyType`, so look the cases up in the attribute it refers to. For an array,
+  // these are the types of its elements. None if they can't be told.
+  private def possibleTypes(cs: ClassSpec, expr: Ast.expr, seen: Set[(List[String], String)] = Set()): Option[List[DataType]] = {
+    def all(exprs: Seq[Ast.expr]): Option[List[DataType]] = {
+      val types = exprs.map(possibleTypes(cs, _, seen))
+      if (types.forall(_.isDefined)) Some(types.flatMap(_.get).toList) else None
+    }
+
+    def member(owner: ClassSpec, name: String): Option[List[DataType]] = {
+      val attr = owner.seq.find(_.id == NamedIdentifier(name)).map(_.dataType)
+        .orElse(owner.params.find(_.id == NamedIdentifier(name)).map(_.dataType))
+      val types = attr.map(leafTypes).orElse(
+        owner.instances.get(InstanceIdentifier(name)).flatMap {
+          case p: ParseInstanceSpec => Some(leafTypes(p.dataType))
+          case v: ValueInstanceSpec =>
+            val key = (owner.name, name)
+            v.dataTypeOpt match {
+              case Some(t) if !leafTypes(t).contains(AnyType) => Some(leafTypes(t))
+              case _ if seen.contains(key) => None
+              case _ => possibleTypes(owner, v.value, seen + key)
+            }
+        }
+      )
+      types.filterNot(_.contains(AnyType))
+    }
+
+    expr match {
+      case Ast.expr.Name(id) => member(cs, id.name)
+      case Ast.expr.Attribute(obj, id) =>
+        val owners: Option[List[ClassSpec]] = obj match {
+          case Ast.expr.Name(Ast.identifier("_root")) => Some(List(typeProvider.topClass))
+          case _ => possibleTypes(cs, obj, seen).map(_.collect { case ut: UserType => ut.classSpec }.flatten)
+        }
+        owners.flatMap { os =>
+          val types = os.map(member(_, id.name))
+          if (types.nonEmpty && types.forall(_.isDefined)) Some(types.flatMap(_.get)) else None
+        }
+      case Ast.expr.Subscript(array, _) => possibleTypes(cs, array, seen)
+      case Ast.expr.IfExp(_, ifTrue, ifFalse) => all(Seq(ifTrue, ifFalse))
+      case Ast.expr.List(elements) => all(elements)
+      case _ => None
+    }
+  }
+
+  // Whether a value instance of this type, or an element of it, can be an object.
+  private def mayBeObject(cs: ClassSpec, expr: Ast.expr, dataType: DataType): Boolean = dataType match {
+    case at: ArrayType => mayBeObject(cs, expr, at.elType)
+    case st: SwitchType => leafTypes(st).exists(isObjectType)
+    case AnyType => possibleTypes(cs, expr).forall(_.exists(isObjectType))
+    case t => isObjectType(t)
   }
 
   // Array elements that can be shown. Nested arrays can't.
   private def isShownElement(elType: DataType): Boolean = elType match {
     case _: NumericType | _: BooleanType | _: StrType | _: BytesType | _: EnumType => true
-    case t => isObjectElement(t)
+    case t => isObjectType(t) || isDynamicType(t)
   }
 
   // Whether any type of this dissector, nested and imported ones included, has a
   // value instance referring to an object. Only then is the tree recorded.
   private lazy val usesObjectAliases: Boolean =
-    reachableTypes(List(typeProvider.topClass), cs => cs.types.values ++ parsedTypes(cs)).exists(
-      _.instances.values.exists {
-        case vi: ValueInstanceSpec => vi.dataTypeOpt.exists {
-          case at: ArrayType => isObjectElement(at.elType)
-          case t => isObjectType(t)
-        }
+    reachableTypes(List(typeProvider.topClass), cs => cs.types.values ++ parsedTypes(cs)).exists { cs =>
+      cs.instances.values.exists {
+        case vi: ValueInstanceSpec => vi.dataTypeOpt.exists(mayBeObject(cs, vi.value, _))
         case _ => false
       }
-    )
+    }
 
   // Whether the type being compiled can, directly or indirectly, contain itself
   // and therefore needs the guard against endless recursion. Types with
@@ -416,10 +475,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     vi.dataTypeOpt match {
       case None => // type undecided, nothing sensible to display
       case Some(t) if isObjectType(t) => emitValueInstanceObject(instName, vi)
+      case Some(t) if isDynamicType(t) => emitValueInstanceDynamic(instName, vi, t)
       case Some(at: ArrayType) if isShownElement(at.elType) =>
         emitValueInstanceArray(instName, vi, at.elType)
-      case Some(_: SwitchType | _: ArrayType |
-                KaitaiStreamType | OwnedKaitaiStreamType) =>
+      case Some(_: ArrayType | KaitaiStreamType | OwnedKaitaiStreamType) =>
         // nested arrays/streams (`_io`) have no single-value Wireshark
         // representation: they are Lua tables, which tree:add() rejects
         // for any ftype. The lazy getter still exists, so other expressions
@@ -466,7 +525,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   // Shows an array the way a repeated attribute is shown: one item per element,
   // all under the instance's name.
   private def emitValueInstanceArray(instName: InstanceIdentifier, vi: ValueInstanceSpec, elType: DataType): Unit = {
-    val guarded = isObjectElement(elType) && needsRecursionGuard
+    val guarded = mayBeObject(typeProvider.nowClass, vi.value, elType) && needsRecursionGuard
     if (guarded) {
       out.puts("if not self._ks_repeated then")
       out.inc
@@ -476,15 +535,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     out.inc
     out.puts("for _, _el in ipairs(_val) do")
     out.inc
-    if (isObjectElement(elType))
-      emitObjectCopy(instName, "_el")
-    else elType match {
-      case _: BytesType =>
-        // Wireshark takes the bytes of an item from a tvb range, so computed
-        // bytes get a small tvb of their own. An empty one can't be made.
-        val shortName = publicMemberName(instName)
-        out.puts(s"local _value = #_el > 0 and ByteArray.new(_el, true):tvb('$shortName')() or _el")
-        emitScalarItem(instName, elType, "_value")
+    elType match {
+      case t if isObjectType(t) => emitObjectCopy(instName, "_el")
+      case t if isDynamicType(t) => emitDynamicItem(instName, vi.value, t, "_el")
+      case _: BytesType => emitBytesItem(instName, elType, "_el")
       case _ => emitScalarItem(instName, elType, "_el")
     }
     out.dec
@@ -497,6 +551,104 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
       out.dec
       out.puts("end")
     }
+  }
+
+  private def emitBytesItem(instName: InstanceIdentifier, dataType: DataType, value: String): Unit = {
+    // Wireshark takes the bytes of an item from a tvb range, so computed bytes
+    // get a small tvb of their own. An empty one can't be made.
+    val shortName = publicMemberName(instName)
+    out.puts(s"local _value = #$value > 0 and ByteArray.new($value, true):tvb('$shortName')() or $value")
+    emitScalarItem(instName, dataType, "_value")
+  }
+
+  private def emitValueInstanceDynamic(instName: InstanceIdentifier, vi: ValueInstanceSpec, dataType: DataType): Unit = {
+    val guarded = mayBeObject(typeProvider.nowClass, vi.value, dataType) && needsRecursionGuard
+    if (guarded) {
+      out.puts("if not self._ks_repeated then")
+      out.inc
+    }
+    emitValueInstanceEval(vi, vi.value)
+    out.puts("if _ok and _val ~= nil then")
+    out.inc
+    emitDynamicItem(instName, vi.value, dataType, "_val")
+    out.dec
+    out.puts("end")
+    out.dec
+    out.puts("end") // of the `do` opened by emitValueInstanceEval
+    if (guarded) {
+      out.dec
+      out.puts("end")
+    }
+  }
+
+  // Shows a value whose kind is only known at run time, e.g. the result of a
+  // `switch-on`: one branch per kind the value can have, each with its own field.
+  private def emitDynamicItem(instName: InstanceIdentifier, expr: Ast.expr, dataType: DataType, value: String): Unit = {
+    val known: Option[List[DataType]] = dataType match {
+      case st: SwitchType => Some(leafTypes(st))
+      case _ => possibleTypes(typeProvider.nowClass, expr)
+    }
+    // if the types can't be told, be prepared for any of them
+    val types = known.getOrElse(List(KaitaiStructType, CalcIntType, CalcFloatType, CalcBooleanType, CalcBytesType))
+
+    val enums = types.collect { case et: EnumType => et }
+    val ints = types.collect {
+      case t: IntType => t
+      case t: BitsType => t
+      case t: EnumType => t
+    }
+
+    var keyword = "if"
+    def branch(condition: String)(body: => Unit): Unit = {
+      out.puts(s"$keyword $condition then")
+      keyword = "elseif"
+      out.inc
+      body
+      out.dec
+    }
+
+    if (types.exists(isObjectType))
+      branch(s"type($value) == 'table' and $value._tree") {
+        emitObjectCopy(instName, value)
+      }
+    if (ints.nonEmpty) {
+      // an enum value is a table, or a plain number if the enum doesn't list it
+      val isEnum = if (enums.nonEmpty) s" or (type($value) == 'table' and $value.label ~= nil)" else ""
+      branch(s"math.type($value) == 'integer'$isEnum") {
+        ints.distinct match {
+          // one and the same enum: keep its value names
+          case List(et: EnumType) => emitScalarItem(instName, et, value)
+          case List(t) => emitScalarItem(instName, t, value)
+          case _ =>
+            val number = if (enums.nonEmpty) s"(type($value) == 'table' and $value.value or $value)" else value
+            val specs = ints.map {
+              case et: EnumType => attr2wireshark(et.basedOn)
+              case t => attr2wireshark(t)
+            }
+            mergeIntSpecs(specs.distinct).foreach(spec => emitScalarItem(instName, CalcIntType, number, Some(spec)))
+        }
+      }
+    }
+    if (types.exists(_.isInstanceOf[FloatType]))
+      branch(s"math.type($value) == 'float'") {
+        emitScalarItem(instName, CalcFloatType, value)
+      }
+    if (types.exists(_.isInstanceOf[BooleanType]))
+      branch(s"type($value) == 'boolean'") {
+        emitScalarItem(instName, CalcBooleanType, value)
+      }
+    // Strings and byte arrays are both Lua strings and can't be told apart at
+    // run time: if both are possible, show the raw bytes.
+    if (types.exists(_.isInstanceOf[BytesType]))
+      branch(s"type($value) == 'string'") {
+        emitBytesItem(instName, CalcBytesType, value)
+      }
+    else if (types.exists(_.isInstanceOf[StrType]))
+      branch(s"type($value) == 'string'") {
+        emitScalarItem(instName, CalcStrType, value)
+      }
+    if (keyword == "elseif")
+      out.puts("end")
   }
 
   // Opens a `do` block declaring `_ok` and `_val`, the result of a value
@@ -535,8 +687,13 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     out.puts("end")
   }
 
-  private def emitScalarItem(instName: InstanceIdentifier, dataType: DataType, value: String): Unit = {
-    val spec = attr2wireshark(dataType)
+  private def emitScalarItem(
+    instName: InstanceIdentifier,
+    dataType: DataType,
+    value: String,
+    specOverride: Option[String] = None
+  ): Unit = {
+    val spec = specOverride.getOrElse(attr2wireshark(dataType))
     val shortName = publicMemberName(instName)
     val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + shortName
     val fieldRef = registerProtoField(protoFieldName(instName), protoFieldArgs(shortName, dotName, spec, dataType))
@@ -682,8 +839,14 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     val specs = caseTypes.map(attr2wireshark).distinct
     if (specs.size == 1) return Some(specs.head)
 
-    // Mixed integer widths/signedness (e.g. u1/u2/u4/u8): use the smallest
-    // ftype that holds all of them.
+    mergeIntSpecs(specs)
+  }
+
+  // Mixed integer widths/signedness (e.g. u1/u2/u4/u8): use the smallest ftype
+  // that holds all of them.
+  private def mergeIntSpecs(specs: List[String]): Option[String] = {
+    if (specs.size == 1) return Some(specs.head)
+
     val IntSpec = "(U?INT)(\\d+)".r
     val parsed = specs.collect { case IntSpec(kind, w) => (kind == "INT", w.toInt) }
     if (parsed.size != specs.size) return None
