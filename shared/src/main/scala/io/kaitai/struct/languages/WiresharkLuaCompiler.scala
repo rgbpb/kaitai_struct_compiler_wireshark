@@ -36,11 +36,15 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     // one Lua `local` each: a function may only have ~200 locals / 255 upvalues,
     // which a large spec would exceed.
     importList.add(s"local $fieldsTable = {}")
+    // one entry: ImportList drops duplicate lines, such as repeated `end`s
+    if (usesObjectAliases)
+      importList.add(treeHelpers.mkString("\n"))
     out.puts
     out.puts(s"function ${protoName}.dissector(tvb, pinfo, root)")
     out.inc
     out.puts(s"pinfo.cols.protocol = '$className'")
-    out.puts(s"local tree = root:add($protoName, tvb(), '$className')")
+    val rootItem = s"root:add($protoName, tvb(), '$className')"
+    out.puts(s"local tree = ${if (usesObjectAliases) s"ks_tree($rootItem)" else rootItem}")
     out.puts(s"local io = $kstreamName(TVBStream(tvb))")
     out.puts(s"local obj = $className(io, tree)")
     out.dec
@@ -72,6 +76,21 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     parsed.flatMap(userTypes)
   }
 
+  private def isObjectType(dataType: DataType): Boolean = dataType match {
+    case _: UserType | CalcKaitaiStructType(_) => true
+    case _ => false
+  }
+
+  // Whether any type of this dissector, nested and imported ones included, has a
+  // value instance referring to an object. Only then is the tree recorded.
+  private lazy val usesObjectAliases: Boolean =
+    reachableTypes(List(typeProvider.topClass), cs => cs.types.values ++ parsedTypes(cs)).exists(
+      _.instances.values.exists {
+        case vi: ValueInstanceSpec => vi.dataTypeOpt.exists(isObjectType)
+        case _ => false
+      }
+    )
+
   // Whether the type being compiled can, directly or indirectly, contain itself
   // and therefore needs the guard against endless recursion. Types with
   // parameters are excluded: the same type at the same position may parse
@@ -80,6 +99,50 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     val cs = typeProvider.nowClass
     cs.params.isEmpty && reachableTypes(parsedTypes(cs), parsedTypes).exists(_.name == cs.name)
   }
+
+  // Lua helpers emitted at the top of dissectors that have object aliases.
+  //
+  // wslua can't enumerate the children of a TreeItem, so `ks_tree` wraps one and
+  // records what is added to it. `mirror` replays that record elsewhere, which
+  // shows an already parsed object a second time without reading it again.
+  //
+  // `ks_is_enclosing` tells whether `obj` is `node` or one of its parents:
+  // mirroring such an object would copy a tree into itself.
+  private val treeHelpers: List[String] = List(
+    "local function ks_tree(item)",
+    "    local node = {item = item, calls = {}}",
+    "    function node:add(...)",
+    "        local child = ks_tree(self.item:add(...))",
+    "        self.calls[#self.calls + 1] = {args = table.pack(...), child = child}",
+    "        return child",
+    "    end",
+    "    function node:set_len(len)",
+    "        self.len = len",
+    "        self.item:set_len(len)",
+    "    end",
+    "    function node:set_generated()",
+    "        self.generated = true",
+    "        self.item:set_generated()",
+    "    end",
+    "    function node:mirror(source)",
+    "        for _, call in ipairs(source.calls) do",
+    "            local child = self:add(table.unpack(call.args, 1, call.args.n))",
+    "            if call.child.len then child:set_len(call.child.len) end",
+    "            if call.child.generated then child:set_generated() end",
+    "            child:mirror(call.child)",
+    "        end",
+    "    end",
+    "    return node",
+    "end",
+    "local function ks_is_enclosing(obj, node)",
+    "    if rawequal(obj, node._root) then return true end",
+    "    while node do",
+    "        if rawequal(obj, node) then return true end",
+    "        node = node._parent",
+    "    end",
+    "    return false",
+    "end"
+  )
 
   // Reads `-x-wireshark:` from the root type's `meta:` block (see MetaSpec.raw)
   // and emits the DissectorTable registration(s) it describes, e.g.:
@@ -338,28 +401,48 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   private def emitValueInstanceItem(instName: InstanceIdentifier, vi: ValueInstanceSpec): Unit =
     vi.dataTypeOpt match {
       case None => // type undecided, nothing sensible to display
-      case Some(_: UserType | _: SwitchType | _: ArrayType | CalcKaitaiStructType(_) |
+      case Some(t) if isObjectType(t) => emitValueInstanceObject(instName, vi)
+      case Some(_: SwitchType | _: ArrayType |
                 KaitaiStreamType | OwnedKaitaiStreamType) =>
-        // objects/arrays/streams (`_io`) have no single-value Wireshark
+        // arrays/streams (`_io`) have no single-value Wireshark
         // representation: they are Lua tables, which tree:add() rejects
         // for any ftype. The lazy getter still exists, so other expressions
         // (e.g. `one_or_two_io.size`) keep working.
       case Some(dataType) => emitValueInstanceField(instName, vi, dataType)
     }
 
-  private def emitValueInstanceField(instName: InstanceIdentifier, vi: ValueInstanceSpec, dataType: DataType): Unit = {
-    // For `enum:` the parser wrapped the expression in EnumById; the tree needs
-    // the plain number (Wireshark applies the valuestring itself), so unwrap it.
-    val rawExpr = vi.value match {
-      case Ast.expr.EnumById(_, inner, _) => inner
-      case other => other
+  // A value instance of a user type (e.g. `header.as<foo>`), or of a type only
+  // known to be some struct (e.g. `flag ? a : b`), refers to an object
+  // that has been parsed already: show it again under the instance's name.
+  // The copy is added to `item` directly, so it isn't recorded: aliases are not
+  // mirrored again as part of other aliases, which keeps the tree from blowing up.
+  private def emitValueInstanceObject(instName: InstanceIdentifier, vi: ValueInstanceSpec): Unit = {
+    val guarded = needsRecursionGuard
+    if (guarded) {
+      out.puts("if not self._ks_repeated then")
+      out.inc
     }
-    val spec = attr2wireshark(dataType)
-    val shortName = publicMemberName(instName)
-    val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + shortName
-    val fieldRef = registerProtoField(protoFieldName(instName), protoFieldArgs(shortName, dotName, spec, dataType))
+    emitValueInstanceEval(vi, vi.value)
+    // `_val._tree` is nil for objects that have no tree items, e.g. opaque types
+    out.puts("if _ok and _val ~= nil and _val._tree and not ks_is_enclosing(_val, self) then")
+    out.inc
+    out.puts(s"local _item = self._tree.item:add('${publicMemberName(instName)}')")
+    out.puts("_item:set_generated()")
+    out.puts("ks_tree(_item):mirror(_val._tree)")
+    out.dec
+    out.puts("end")
+    out.dec
+    out.puts("end") // of the `do` opened by emitValueInstanceEval
+    if (guarded) {
+      out.dec
+      out.puts("end")
+    }
+  }
 
-    val valueLua = translator.translate(rawExpr)
+  // Opens a `do` block declaring `_ok` and `_val`, the result of a value
+  // instance. The caller closes the block.
+  private def emitValueInstanceEval(vi: ValueInstanceSpec, expr: Ast.expr): Unit = {
+    val valueLua = translator.translate(expr)
     out.puts("do")
     out.inc
     out.puts("local _ok, _val = pcall(function()")
@@ -373,6 +456,21 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
     out.dec
     out.puts("end)")
+  }
+
+  private def emitValueInstanceField(instName: InstanceIdentifier, vi: ValueInstanceSpec, dataType: DataType): Unit = {
+    // For `enum:` the parser wrapped the expression in EnumById; the tree needs
+    // the plain number (Wireshark applies the valuestring itself), so unwrap it.
+    val rawExpr = vi.value match {
+      case Ast.expr.EnumById(_, inner, _) => inner
+      case other => other
+    }
+    val spec = attr2wireshark(dataType)
+    val shortName = publicMemberName(instName)
+    val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + shortName
+    val fieldRef = registerProtoField(protoFieldName(instName), protoFieldArgs(shortName, dotName, spec, dataType))
+
+    emitValueInstanceEval(vi, rawExpr)
     out.puts("if _ok and _val ~= nil then")
     out.inc
     // No tvb range here on purpose: a value instance isn't backed by any actual
