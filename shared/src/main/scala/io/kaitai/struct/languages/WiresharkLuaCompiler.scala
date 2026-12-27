@@ -680,7 +680,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     emitValueInstanceEval(vi, rawExpr)
     out.puts("if _ok and _val ~= nil then")
     out.inc
-    emitScalarItem(instName, dataType, "_val")
+    dataType match {
+      case _: BytesType => emitBytesItem(instName, dataType, "_val")
+      case _ => emitScalarItem(instName, dataType, "_val")
+    }
     out.dec
     out.puts("end")
     out.dec
