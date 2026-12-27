@@ -81,12 +81,26 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     case _ => false
   }
 
+  private def isObjectElement(elType: DataType): Boolean = elType match {
+    case _: StructType => true
+    case _ => false
+  }
+
+  // Array elements that can be shown. Nested arrays can't.
+  private def isShownElement(elType: DataType): Boolean = elType match {
+    case _: NumericType | _: BooleanType | _: StrType | _: BytesType | _: EnumType => true
+    case t => isObjectElement(t)
+  }
+
   // Whether any type of this dissector, nested and imported ones included, has a
   // value instance referring to an object. Only then is the tree recorded.
   private lazy val usesObjectAliases: Boolean =
     reachableTypes(List(typeProvider.topClass), cs => cs.types.values ++ parsedTypes(cs)).exists(
       _.instances.values.exists {
-        case vi: ValueInstanceSpec => vi.dataTypeOpt.exists(isObjectType)
+        case vi: ValueInstanceSpec => vi.dataTypeOpt.exists {
+          case at: ArrayType => isObjectElement(at.elType)
+          case t => isObjectType(t)
+        }
         case _ => false
       }
     )
@@ -402,9 +416,11 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     vi.dataTypeOpt match {
       case None => // type undecided, nothing sensible to display
       case Some(t) if isObjectType(t) => emitValueInstanceObject(instName, vi)
+      case Some(at: ArrayType) if isShownElement(at.elType) =>
+        emitValueInstanceArray(instName, vi, at.elType)
       case Some(_: SwitchType | _: ArrayType |
                 KaitaiStreamType | OwnedKaitaiStreamType) =>
-        // arrays/streams (`_io`) have no single-value Wireshark
+        // nested arrays/streams (`_io`) have no single-value Wireshark
         // representation: they are Lua tables, which tree:add() rejects
         // for any ftype. The lazy getter still exists, so other expressions
         // (e.g. `one_or_two_io.size`) keep working.
@@ -423,12 +439,56 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
       out.inc
     }
     emitValueInstanceEval(vi, vi.value)
-    // `_val._tree` is nil for objects that have no tree items, e.g. opaque types
-    out.puts("if _ok and _val ~= nil and _val._tree and not ks_is_enclosing(_val, self) then")
+    out.puts("if _ok and _val ~= nil then")
+    out.inc
+    emitObjectCopy(instName, "_val")
+    out.dec
+    out.puts("end")
+    out.dec
+    out.puts("end") // of the `do` opened by emitValueInstanceEval
+    if (guarded) {
+      out.dec
+      out.puts("end")
+    }
+  }
+
+  private def emitObjectCopy(instName: InstanceIdentifier, obj: String): Unit = {
+    // `_tree` is nil for objects that have no tree items, e.g. opaque types
+    out.puts(s"if $obj._tree and not ks_is_enclosing($obj, self) then")
     out.inc
     out.puts(s"local _item = self._tree.item:add('${publicMemberName(instName)}')")
     out.puts("_item:set_generated()")
-    out.puts("ks_tree(_item):mirror(_val._tree)")
+    out.puts(s"ks_tree(_item):mirror($obj._tree)")
+    out.dec
+    out.puts("end")
+  }
+
+  // Shows an array the way a repeated attribute is shown: one item per element,
+  // all under the instance's name.
+  private def emitValueInstanceArray(instName: InstanceIdentifier, vi: ValueInstanceSpec, elType: DataType): Unit = {
+    val guarded = isObjectElement(elType) && needsRecursionGuard
+    if (guarded) {
+      out.puts("if not self._ks_repeated then")
+      out.inc
+    }
+    emitValueInstanceEval(vi, vi.value)
+    out.puts("if _ok and _val ~= nil then")
+    out.inc
+    out.puts("for _, _el in ipairs(_val) do")
+    out.inc
+    if (isObjectElement(elType))
+      emitObjectCopy(instName, "_el")
+    else elType match {
+      case _: BytesType =>
+        // Wireshark takes the bytes of an item from a tvb range, so computed
+        // bytes get a small tvb of their own. An empty one can't be made.
+        val shortName = publicMemberName(instName)
+        out.puts(s"local _value = #_el > 0 and ByteArray.new(_el, true):tvb('$shortName')() or _el")
+        emitScalarItem(instName, elType, "_value")
+      case _ => emitScalarItem(instName, elType, "_el")
+    }
+    out.dec
+    out.puts("end")
     out.dec
     out.puts("end")
     out.dec
@@ -465,25 +525,33 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
       case Ast.expr.EnumById(_, inner, _) => inner
       case other => other
     }
+    emitValueInstanceEval(vi, rawExpr)
+    out.puts("if _ok and _val ~= nil then")
+    out.inc
+    emitScalarItem(instName, dataType, "_val")
+    out.dec
+    out.puts("end")
+    out.dec
+    out.puts("end")
+  }
+
+  private def emitScalarItem(instName: InstanceIdentifier, dataType: DataType, value: String): Unit = {
     val spec = attr2wireshark(dataType)
     val shortName = publicMemberName(instName)
     val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + shortName
     val fieldRef = registerProtoField(protoFieldName(instName), protoFieldArgs(shortName, dotName, spec, dataType))
-
-    emitValueInstanceEval(vi, rawExpr)
-    out.puts("if _ok and _val ~= nil then")
-    out.inc
+    // enum values are wrapped in a table at run time, the field takes the number
+    val number = dataType match {
+      case _: EnumType => s"(type($value) == 'table' and $value.value or $value)"
+      case _ => value
+    }
     // No tvb range here on purpose: a value instance isn't backed by any actual
     // bytes, and self._io:pos() can land exactly at the end of a byte-limited
     // substream, which some TVBStream wrappers reject as "out of bounds" even
     // for a zero-length range. tree:add(protofield, value) - value with no
     // range - is the standard wslua idiom for a purely computed/generated item.
-    out.puts(s"local _item = self._tree:add($fieldRef, ${wrap64(spec, "_val")})")
+    out.puts(s"local _item = self._tree:add($fieldRef, ${wrap64(spec, number)})")
     out.puts("_item:set_generated()")
-    out.dec
-    out.puts("end")
-    out.dec
-    out.puts("end")
   }
 
   override def attrUserTypeParse(id: Identifier, dataType: UserType, io: String, rep: RepeatSpec, defEndian: Option[FixedEndian], assignType: DataType): Unit = {
