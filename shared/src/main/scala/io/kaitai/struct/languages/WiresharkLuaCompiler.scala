@@ -48,6 +48,39 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     out.puts("")
   }
 
+  // All types reachable from `start` (inclusive) by following `next`.
+  private def reachableTypes(start: List[ClassSpec], next: ClassSpec => Iterable[ClassSpec]): List[ClassSpec] = {
+    val seen = scala.collection.mutable.LinkedHashMap[List[String], ClassSpec]()
+    def visit(cs: ClassSpec): Unit =
+      if (!seen.contains(cs.name)) {
+        seen(cs.name) = cs
+        next(cs).foreach(visit)
+      }
+    start.foreach(visit)
+    seen.values.toList
+  }
+
+  // Types that parsing an object of type `cs` can create objects of.
+  private def parsedTypes(cs: ClassSpec): List[ClassSpec] = {
+    def userTypes(dataType: DataType): List[ClassSpec] = dataType match {
+      case ut: UserType => ut.classSpec.toList
+      case st: SwitchType => st.cases.values.toList.flatMap(userTypes)
+      case _ => Nil
+    }
+    val parsed = cs.seq.map(_.dataType) ++
+      cs.instances.values.collect { case p: ParseInstanceSpec => p.dataType }
+    parsed.flatMap(userTypes)
+  }
+
+  // Whether the type being compiled can, directly or indirectly, contain itself
+  // and therefore needs the guard against endless recursion. Types with
+  // parameters are excluded: the same type at the same position may parse
+  // differently there.
+  private def needsRecursionGuard: Boolean = {
+    val cs = typeProvider.nowClass
+    cs.params.isEmpty && reachableTypes(parsedTypes(cs), parsedTypes).exists(_.name == cs.name)
+  }
+
   // Reads `-x-wireshark:` from the root type's `meta:` block (see MetaSpec.raw)
   // and emits the DissectorTable registration(s) it describes, e.g.:
   //   -x-wireshark:
@@ -124,6 +157,24 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     out.puts("self._parent = parent")
     out.puts("self._root = root or self")
     out.puts("self._tree = tree")
+    // An object that starts where one of its parents of the same type started
+    // would parse exactly the same thing again, forever.
+    if (needsRecursionGuard) {
+      val typeName = types2class(name)
+      out.puts(s"self._ks_type = '$typeName'")
+      out.puts("self._ks_start = io:pos()")
+      out.puts("local _p = parent")
+      out.puts("while _p do")
+      out.inc
+      out.puts("if _p._ks_type == self._ks_type and _p._io == io and _p._ks_start == self._ks_start then")
+      out.inc
+      out.puts("self._ks_repeated = true")
+      out.dec
+      out.puts("end")
+      out.puts("_p = _p._parent")
+      out.dec
+      out.puts("end")
+    }
     if (isHybrid)
       out.puts("self._is_le = is_le")
 
@@ -252,6 +303,9 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   //    items from inside their getter, so it is enough to trigger the getter.
   // Each evaluation runs under pcall so an instance that can't be computed
   // (nil operand, position outside the packet, etc.) doesn't abort the dissector.
+  // Exception: an object that repeats one of its parents (see
+  // classConstructorHeader) doesn't expand further objects, which would otherwise
+  // recurse until Lua's stack overflows. Its getters still work on demand.
   override def readFooter(): Unit = {
     if (curReadEndian.isEmpty) {
       typeProvider.nowClass.instances.foreach {
@@ -269,7 +323,8 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   // type - which is still in the middle of its own `_read` - would continue
   // reading from the wrong place. So the position is restored unconditionally.
   private def emitParseInstanceEval(instName: InstanceIdentifier): Unit = {
-    out.puts("do")
+    val guarded = needsRecursionGuard
+    out.puts(if (guarded) "if not self._ks_repeated then" else "do")
     out.inc
     out.puts(s"local _pos = $privateIoName:pos()")
     out.puts(s"pcall(function() return self.${publicMemberName(instName)} end)")
