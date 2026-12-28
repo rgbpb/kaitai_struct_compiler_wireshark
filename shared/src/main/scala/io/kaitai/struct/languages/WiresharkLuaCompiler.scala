@@ -230,17 +230,22 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   //       pattern: 11159
   // typeProvider.topClass (not nowClass, which by this point in codegen no
   // longer points at the root type) is the root ClassSpec, and .meta is a
-  // plain field on it - no further unwrapping needed.
+  // plain field on it - no further unwrapping needed. A CLI table/pattern pair
+  // replaces all registrations from the root type's metadata.
   override def fileFooter(topClassName: String): Unit = {
     emitProtoFieldDeclarations()
-    // TShark passes -X lua_scriptN arguments as top-level chunk varargs.
-    out.puts("local arg_ethertype = ...")
-    typeProvider.topClass.meta.raw.get("-x-wireshark") match {
-      case Some(regs: List[_]) => regs.foreach(emitWiresharkRegistration)
-      case Some(reg: Map[_, _]) => emitWiresharkRegistration(reg)
-      case Some(_) | None => // absent, or a shape we don't recognize - nothing to register
+    (config.wiresharkTable, config.wiresharkPattern) match {
+      case (Some(table), Some(pattern)) =>
+        emitDissectorTableRegistration(table, pattern.toString)
+      case (None, None) =>
+        typeProvider.topClass.meta.raw.get("-x-wireshark") match {
+          case Some(regs: List[_]) => regs.foreach(emitWiresharkRegistration)
+          case Some(reg: Map[_, _]) => emitWiresharkRegistration(reg)
+          case Some(_) | None => // absent, or a shape we don't recognize - nothing to register
+        }
+      case _ =>
+        throw new IllegalArgumentException("--wireshark-table and --wireshark-pattern must be specified together")
     }
-    emitArgumentEthertypeRegistration()
   }
 
   private def emitWiresharkRegistration(regAny: Any): Unit = {
@@ -256,31 +261,25 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
           case s: String => s"'$s'"
           case n => n.toString
         }
-        val varName = s"dt_${table.replaceAll("[^a-zA-Z0-9_]", "_")}"
-        if (table == "ethertype") {
-          out.puts("if arg_ethertype == nil then")
-          out.inc
-        }
-        out.puts(s"local $varName = DissectorTable.get('$table')")
-        out.puts(s"$varName:add($patternLua, $protoName)")
-        if (table == "ethertype") {
-          out.dec
-          out.puts("end")
-        }
+        emitDissectorTableRegistration(table, patternLua)
       case _ =>
         // malformed entry (missing table/pattern) - ignore rather than fail the build
     }
   }
 
-  private def emitArgumentEthertypeRegistration(): Unit = {
-    out.puts("if arg_ethertype ~= nil then")
-    out.inc
-    out.puts("local ethertype = tonumber(arg_ethertype)")
-    out.puts("assert(ethertype and ethertype % 1 == 0 and ethertype >= 0x0600 and ethertype <= 0xFFFF, 'expected an integer EtherType from 0x0600 to 0xFFFF')")
-    out.puts("local dt_ethertype = DissectorTable.get('ethertype')")
-    out.puts(s"dt_ethertype:add(ethertype, $protoName)")
-    out.dec
-    out.puts("end")
+  private def emitDissectorTableRegistration(table: String, patternLua: String): Unit = {
+    val varName = s"dt_${table.replaceAll("[^a-zA-Z0-9_]", "_")}"
+    val escapedTable = table.flatMap {
+      case '\\' => "\\\\"
+      case '\'' => "\\'"
+      case '\n' => "\\n"
+      case '\r' => "\\r"
+      case '\t' => "\\t"
+      case c if c < ' ' || c == '\u007f' => f"\\${c.toInt}%03d"
+      case c => c.toString
+    }
+    out.puts(s"local $varName = DissectorTable.get('$escapedTable')")
+    out.puts(s"$varName:add($patternLua, $protoName)")
   }
 
   override def classConstructorHeader(name: List[String], parentType: DataType, rootClassName: List[String], isHybrid: Boolean, params: List[ParamDefSpec]): Unit = {

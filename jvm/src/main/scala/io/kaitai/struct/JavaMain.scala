@@ -35,6 +35,15 @@ object JavaMain {
 
       head(Version.name, Version.version)
 
+      implicit val wiresharkPatternRead: scopt.Read[Long] = scopt.Read.reads { value =>
+        try {
+          java.lang.Long.decode(value)
+        } catch {
+          case _: NumberFormatException =>
+            throw new IllegalArgumentException(s"'$value' is not a valid numeric Wireshark dissector pattern")
+        }
+      }
+
       arg[String]("<file>...").unbounded().action { (x, c) =>
         c.copy(srcFiles = c.srcFiles :+ x) } text("source files (.ksy)")
 
@@ -129,6 +138,26 @@ object JavaMain {
         c.copy(runtime = c.runtime.copy(nimOpaque = x))
       } text("Directory of opaque Nim modules (Nim only, default: directory of generated module)")
 
+      opt[String]("wireshark-table").valueName("<table>").action { (x, c) =>
+        c.copy(runtime = c.runtime.copy(wiresharkTable = Some(x)))
+      } text("Wireshark dissector table (Wireshark only; used with --wireshark-pattern)") validate { x =>
+        if (x.nonEmpty) {
+          success
+        } else {
+          failure("Wireshark dissector table must not be empty")
+        }
+      }
+
+      opt[Long]("wireshark-pattern").valueName("<pattern>").action { (x, c) =>
+        c.copy(runtime = c.runtime.copy(wiresharkPattern = Some(x)))
+      } text("numeric registration pattern (Wireshark only; used with --wireshark-table)") validate { x =>
+        if (x >= 0) {
+          success
+        } else {
+          failure("Wireshark dissector pattern must be non-negative")
+        }
+      }
+
       opt[Boolean]("opaque-types") action { (x, c) =>
         c.copy(runtime = c.runtime.copy(opaqueTypes = x))
       } text("opaque types allowed, default: false")
@@ -171,6 +200,14 @@ object JavaMain {
       opt[Unit]("debug") action { (x, c) =>
         c.copy(runtime = c.runtime.copy(autoRead = false, readStoresPos = true))
       } text("same as --no-auto-read --read-pos (useful for visualization tools)")
+
+      checkConfig { c =>
+        if (c.runtime.wiresharkTable.isDefined == c.runtime.wiresharkPattern.isDefined) {
+          success
+        } else {
+          failure("--wireshark-table and --wireshark-pattern must be specified together")
+        }
+      }
 
       help("help") text("display this help and exit")
       version("version") text("output version information and exit")

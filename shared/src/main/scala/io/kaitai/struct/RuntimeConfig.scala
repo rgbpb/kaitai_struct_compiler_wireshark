@@ -106,5 +106,7 @@ case class RuntimeConfig(
   phpNamespace: String = "",
   pythonPackage: String = "",
   nimModule: String = "kaitai_struct_nim_runtime",
-  nimOpaque: String = ""
+  nimOpaque: String = "",
+  wiresharkTable: Option[String] = None,
+  wiresharkPattern: Option[Long] = None
 )
