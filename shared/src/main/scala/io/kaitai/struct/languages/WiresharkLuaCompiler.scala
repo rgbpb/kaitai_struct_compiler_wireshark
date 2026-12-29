@@ -726,7 +726,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   ): Unit = {
     val spec = specOverride.getOrElse(attr2wireshark(dataType))
     val shortName = publicMemberName(instName)
-    val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + shortName
+    val dotName = filterName(instName)
     val fieldRef = registerProtoField(protoFieldName(instName), protoFieldArgs(shortName, dotName, spec, dataType))
     // enum values are wrapped in a table at run time, the field takes the number
     val number = dataType match {
@@ -768,6 +768,18 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     if (tvbCalcSize) {
       out.puts(s"_tree:set_len($io:pos() - _offset)")
     }
+  }
+
+  // Display filter name of a field, made of .ksy ids and always starting with the
+  // protocol's own name, so that dissectors bundling the same import don't share
+  // names: `<proto>.<type>.<field>`, or `<proto>.<import>.<type>.<field>` for a
+  // field of an imported spec.
+  private def filterName(id: Identifier): String = {
+    // not `topClass`, which is the module being compiled
+    val protoId = typeProvider.allClasses.firstSpec.name.head
+    val typePath = typeProvider.nowClass.name
+    val path = if (typePath.head == protoId) typePath else protoId :: typePath
+    (path :+ publicMemberName(id)).mkString(".")
   }
 
   def protoFieldName(id: Identifier): String = {
@@ -908,7 +920,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   private def emitAttrField(attrName: Identifier, attrType: DataType, spec: String, io: String, repeat: RepeatSpec, guardNil: Boolean): Unit = {
     // publicMemberName: an instance is shown as `header`, not as `_m_header`
     val shortName = publicMemberName(attrName)
-    val dotName = typeProvider.nowClass.name.map(x => type2class(x)).mkString(".") + "." + publicMemberName(attrName)
+    val dotName = filterName(attrName)
     val fieldRef = registerProtoField(protoFieldName(attrName), protoFieldArgs(shortName, dotName, spec, attrType))
 
     // For enum fields self.<n> holds the enum-wrapped value, not a plain
