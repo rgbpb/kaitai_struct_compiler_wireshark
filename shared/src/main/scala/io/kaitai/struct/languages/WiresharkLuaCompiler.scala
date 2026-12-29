@@ -40,6 +40,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     if (usesObjectAliases)
       importList.add(treeHelpers.mkString("\n"))
     out.puts
+    // Keeps class names private to this file: several dissectors may bundle
+    // the same import, and all Wireshark scripts share one Lua state.
+    out.puts("local _ENV = setmetatable({}, {__index = _G})")
+    out.puts
     out.puts(s"function ${protoName}.dissector(tvb, pinfo, root)")
     out.inc
     out.puts(s"pinfo.cols.protocol = '$className'")
@@ -154,10 +158,14 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     case t => isObjectType(t) || isDynamicType(t)
   }
 
+  // Parameter names must not collide with `io`, `tree`, `parent` and `root`,
+  // the other arguments of the generated constructors.
+  override def paramName(id: Identifier): String = s"p_${idToStr(id)}"
+
   // Whether any type of this dissector, nested and imported ones included, has a
   // value instance referring to an object. Only then is the tree recorded.
   private lazy val usesObjectAliases: Boolean =
-    reachableTypes(List(typeProvider.topClass), cs => cs.types.values ++ parsedTypes(cs)).exists { cs =>
+    reachableTypes(typeProvider.allClasses.values.toList, cs => cs.types.values ++ parsedTypes(cs)).exists { cs =>
       cs.instances.values.exists {
         case vi: ValueInstanceSpec => vi.dataTypeOpt.exists(mayBeObject(cs, vi.value, _))
         case _ => false
@@ -234,6 +242,9 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   // replaces all registrations from the root type's metadata.
   override def fileFooter(topClassName: String): Unit = {
     emitProtoFieldDeclarations()
+    // The only global of this file: dissectors that use this spec as an opaque
+    // type refer to its root class by name.
+    out.puts(s"_G.${type2class(topClassName)} = ${type2class(topClassName)}")
     (config.wiresharkTable, config.wiresharkPattern) match {
       case (Some(table), Some(pattern)) =>
         emitDissectorTableRegistration(table, pattern.toString)
@@ -427,6 +438,24 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   override def readHeader(endian: Option[FixedEndian], isEmpty: Boolean): Unit = {
     curReadEndian = endian
     super.readHeader(endian, isEmpty)
+    if (endian.isEmpty)
+      typeProvider.nowClass.params.foreach(emitParamItem)
+  }
+
+  // Parameters aren't read from the stream, so show them as generated items.
+  // Only scalar ones: objects and arrays have been parsed (and shown) elsewhere.
+  private def emitParamItem(p: ParamDefSpec): Unit = p.dataType match {
+    case _: NumericType | _: BooleanType | _: StrType | _: BytesType | _: EnumType =>
+      val value = privateMemberName(p.id)
+      out.puts(s"if $value ~= nil then")
+      out.inc
+      p.dataType match {
+        case _: BytesType => emitBytesItem(p.id, p.dataType, value)
+        case _ => emitScalarItem(p.id, p.dataType, value)
+      }
+      out.dec
+      out.puts("end")
+    case _ =>
   }
 
   // Instances are lazy getters that nothing calls during dissection, so they
@@ -552,7 +581,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
   }
 
-  private def emitBytesItem(instName: InstanceIdentifier, dataType: DataType, value: String): Unit = {
+  private def emitBytesItem(instName: Identifier, dataType: DataType, value: String): Unit = {
     // Wireshark takes the bytes of an item from a tvb range, so computed bytes
     // get a small tvb of their own. An empty one can't be made.
     val shortName = publicMemberName(instName)
@@ -690,7 +719,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   }
 
   private def emitScalarItem(
-    instName: InstanceIdentifier,
+    instName: Identifier,
     dataType: DataType,
     value: String,
     specOverride: Option[String] = None
@@ -936,8 +965,10 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
         s"$io:read_bits_int_${bitEndian.toSuffix}($width)"
       case t: UserType =>
         val addParams = Utils.join(t.args.map((a) => translator.translate(a)), "", ", ", ", ")
+        // Opaque types are dissectors generated separately: they need the tree,
+        // but get no parent and no root, as in the other targets.
         val addArgs = if (t.isOpaque) {
-          ""
+          ", _tree"
         } else {
           val parent = t.forcedParent match {
             case Some(USER_TYPE_NO_PARENT) => "nil"
