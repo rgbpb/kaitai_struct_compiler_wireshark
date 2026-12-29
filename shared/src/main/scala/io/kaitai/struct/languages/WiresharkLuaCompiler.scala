@@ -163,12 +163,18 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   override def paramName(id: Identifier): String = s"p_${idToStr(id)}"
 
   // Whether any type of this dissector, nested and imported ones included, has a
-  // value instance referring to an object. Only then is the tree recorded.
+  // value instance or parameter referring to an object. Only then is the tree
+  // recorded.
   private lazy val usesObjectAliases: Boolean =
     reachableTypes(typeProvider.allClasses.values.toList, cs => cs.types.values ++ parsedTypes(cs)).exists { cs =>
       cs.instances.values.exists {
         case vi: ValueInstanceSpec => vi.dataTypeOpt.exists(mayBeObject(cs, vi.value, _))
         case _ => false
+      } || cs.params.exists { p =>
+        p.dataType match {
+          case at: ArrayType => isObjectType(at.elType)
+          case t => isObjectType(t)
+        }
       }
     }
 
@@ -443,19 +449,39 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   }
 
   // Parameters aren't read from the stream, so show them as generated items.
-  // Only scalar ones: objects and arrays have been parsed (and shown) elsewhere.
-  private def emitParamItem(p: ParamDefSpec): Unit = p.dataType match {
-    case _: NumericType | _: BooleanType | _: StrType | _: BytesType | _: EnumType =>
-      val value = privateMemberName(p.id)
+  private def emitParamItem(p: ParamDefSpec): Unit = {
+    val value = privateMemberName(p.id)
+    def emitGuarded(body: => Unit): Unit = {
       out.puts(s"if $value ~= nil then")
       out.inc
-      p.dataType match {
-        case _: BytesType => emitBytesItem(p.id, p.dataType, value)
-        case _ => emitScalarItem(p.id, p.dataType, value)
-      }
+      body
       out.dec
       out.puts("end")
-    case _ =>
+    }
+    p.dataType match {
+      case _: NumericType | _: BooleanType | _: StrType | _: BytesType | _: EnumType =>
+        emitGuarded {
+          p.dataType match {
+            case _: BytesType => emitBytesItem(p.id, p.dataType, value)
+            case _ => emitScalarItem(p.id, p.dataType, value)
+          }
+        }
+      case t if isObjectType(t) =>
+        emitGuarded(emitObjectCopy(p.id, value))
+      case at: ArrayType if isShownElement(at.elType) && !isDynamicType(at.elType) =>
+        emitGuarded {
+          out.puts(s"for _, _el in ipairs($value) do")
+          out.inc
+          at.elType match {
+            case t if isObjectType(t) => emitObjectCopy(p.id, "_el")
+            case _: BytesType => emitBytesItem(p.id, at.elType, "_el")
+            case _ => emitScalarItem(p.id, at.elType, "_el")
+          }
+          out.dec
+          out.puts("end")
+        }
+      case _ =>
+    }
   }
 
   // Instances are lazy getters that nothing calls during dissection, so they
@@ -539,11 +565,11 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
   }
 
-  private def emitObjectCopy(instName: InstanceIdentifier, obj: String): Unit = {
+  private def emitObjectCopy(id: Identifier, obj: String): Unit = {
     // `_tree` is nil for objects that have no tree items, e.g. opaque types
     out.puts(s"if $obj._tree and not ks_is_enclosing($obj, self) then")
     out.inc
-    out.puts(s"local _item = self._tree.item:add('${publicMemberName(instName)}')")
+    out.puts(s"local _item = self._tree.item:add('${publicMemberName(id)}')")
     out.puts("_item:set_generated()")
     out.puts(s"ks_tree(_item):mirror($obj._tree)")
     out.dec
