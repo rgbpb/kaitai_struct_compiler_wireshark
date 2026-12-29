@@ -909,15 +909,29 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
       case st: SwitchType =>
         // The cases were already parsed (each assigns self.<name>); show the
         // result as one field. When no case matched, self.<name> is nil.
-        switchFieldSpec(st).foreach { spec =>
-          emitAttrField(attrName, attrType, spec, io, repeat, guardNil = true)
+        switchFieldSpec(st) match {
+          case Some(spec) =>
+            emitAttrField(attrName, attrType, spec, io, repeat, guardCond = Some(v => s"$v ~= nil"))
+          case None if st.cases.values.exists(_.isInstanceOf[BytesType]) && !st.cases.values.exists(_.isInstanceOf[StrType]) =>
+            // Mixed user-type / bytes switch (e.g. an `else` bytes fallback):
+            // user-type cases already have a subtree, so emit the bytes field
+            // only when the parsed value is a Lua string.
+            emitAttrField(attrName, attrType, "BYTES", io, repeat, guardCond = Some(v => s"type($v) == 'string'"))
+          case None =>
         }
       case _ =>
-        emitAttrField(attrName, attrType, attr2wireshark(attrType), io, repeat, guardNil = false)
+        emitAttrField(attrName, attrType, attr2wireshark(attrType), io, repeat, guardCond = None)
     }
   }
 
-  private def emitAttrField(attrName: Identifier, attrType: DataType, spec: String, io: String, repeat: RepeatSpec, guardNil: Boolean): Unit = {
+  private def emitAttrField(
+    attrName: Identifier,
+    attrType: DataType,
+    spec: String,
+    io: String,
+    repeat: RepeatSpec,
+    guardCond: Option[String => String]
+  ): Unit = {
     // publicMemberName: an instance is shown as `header`, not as `_m_header`
     val shortName = publicMemberName(attrName)
     val dotName = filterName(attrName)
@@ -938,14 +952,15 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     } else {
       s"self._tree:add($fieldRef, $io._io.tvb(_offset, $io:pos() - _offset), ${wrap64(spec, valueSrc)})"
     }
-    if (guardNil) {
-      out.puts(s"if $valueSrc ~= nil then")
-      out.inc
-      out.puts(addStmt)
-      out.dec
-      out.puts("end")
-    } else {
-      out.puts(addStmt)
+    guardCond match {
+      case Some(cond) =>
+        out.puts(s"if ${cond(valueSrc)} then")
+        out.inc
+        out.puts(addStmt)
+        out.dec
+        out.puts("end")
+      case None =>
+        out.puts(addStmt)
     }
   }
 
