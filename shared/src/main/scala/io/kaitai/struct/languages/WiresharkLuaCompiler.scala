@@ -784,12 +784,8 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
     }
     val expr = parseExpr(dataType, newIO, defEndian)
     out.puts(s"local _tree = self._tree:add($tvb, '${publicMemberName(id)}')")
-    // Only the `autoRead = true` path of the base attrUserTypeParse is supported:
-    // the constructor of the generated class calls _read() by itself, so a plain
-    // assignment is enough. With `autoRead = false` (--no-auto-read, --debug or
-    // `ks-debug: true`) the base class would additionally call userTypeDebugRead()
-    // here, but the generated dissector never calls obj:_read() on the top-level
-    // object either, so that mode can't work for this target anyway.
+    // `autoRead` is always on for this target (see WiresharkClassCompiler), so
+    // the constructor calls _read() and a plain assignment is enough.
     handleAssignment(id, expr, rep, false, dataType, dataType)
     if (tvbCalcSize) {
       out.puts(s"_tree:set_len($io:pos() - _offset)")
@@ -849,8 +845,7 @@ class WiresharkLuaCompiler(typeProvider: ClassTypeProvider, config: RuntimeConfi
   // and the tree:add(...) calls), so always request them instead of requiring
   // the user to pass --read-pos. The base implementation only returns true when
   // config.readStoresPos is set; we keep its identifier filter and drop that
-  // condition. Note this deliberately does NOT touch config.autoRead, so the
-  // constructor still runs _read() on its own (--debug would disable that).
+  // condition. `autoRead` is always on for this target, see WiresharkClassCompiler.
   override def attrDebugNeeded(attrId: Identifier): Boolean = attrId match {
     case _: NamedIdentifier | _: NumberedIdentifier | _: InstanceIdentifier => true
     case _ => false

@@ -18,7 +18,16 @@ class WiresharkClassCompiler(
   classSpecs: ClassSpecs,
   topClass: ClassSpec,
   config: RuntimeConfig
-) extends ClassCompiler(classSpecs, topClass, config, WiresharkLuaCompiler) {
+) extends ClassCompiler(
+  classSpecs,
+  topClass,
+  // `ks-debug`, `--debug` and `--no-auto-read` let the caller decide when to
+  // run `_read()`. A dissector has no such caller: it always parses everything,
+  // and the tree built up to a parse error stays visible anyway. Constructors
+  // therefore always read, also in opaque types, which are compiled separately.
+  config.copy(autoRead = true),
+  WiresharkLuaCompiler
+) {
 
   override def compile: CompileLog.SpecSuccess = {
     // `classSpecs` holds the input spec and the transitive closure of its imports
